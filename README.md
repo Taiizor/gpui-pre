@@ -1,3 +1,17 @@
+# gpui-pre 0.3.16 with the right-to-left wrap fix
+
+This repository holds the `gpui-pre` 0.3.16 crate as published on crates.io (built from [zed-industries/zed](https://github.com/zed-industries/zed)) with one change: a right-to-left paragraph that wraps is laid out in reading order, so its first line holds the start of the text instead of the end.
+
+The change is Zed's open pull request ["gpui: Wrap right-to-left text in reading order"](https://github.com/zed-industries/zed/pull/67197) by Yosef Chai, adapted to 0.3.16 (`src/text_system/line_layout.rs`, including the pull request's tests). The first commit is the unmodified crate, so `git diff HEAD~1` shows the whole change.
+
+[Sucrose](https://github.com/Taiizor/Sucrose) uses this through `[patch.crates-io]` pinned to a commit, only until a `gpui-pre` release contains the fix. It is not maintained beyond that; use upstream.
+
+The pull request's unit tests are included, but the crate's test suite does not build outside the Zed repository (its dev-dependencies and test assets are not published), so they run only upstream. `cargo check --lib` passes on this tree; Sucrose tests the wrap through its own Windows text-system tests.
+
+License: Apache-2.0, as the original (`LICENSE-APACHE`).
+
+---
+
 # Welcome to GPUI!
 
 GPUI is a hybrid immediate and retained mode, GPU accelerated, UI framework
