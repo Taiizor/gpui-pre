@@ -1170,8 +1170,18 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+/// The most UTF-16 units of dropped text that are read (up to the first NUL). A longer text is cut there and is then too long to be an
+/// address.
+const DROPPED_TEXT_MAX_UNITS: usize = 4096;
+
+/// The longest address, in bytes, that a dropped text may be to be delivered.
+const DROPPED_ADDRESS_MAX_BYTES: usize = 2048;
+
+/// The drop target of the window. The second field tells whether the drag that is over the window was accepted (it has files, or it
+/// is text that is an http or https address and its source allows a copy): `DragOver` and `Drop` answer `DROPEFFECT_NONE` for
+/// any other drag.
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>, Cell<bool>);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1179,6 +1189,82 @@ impl WindowsDragDropHandler {
             func(input);
             self.0.state.callbacks.input.set(Some(func));
         }
+    }
+
+    /// Delivers the start of a drag with `paths` at the screen position `cursor_position`.
+    fn send_entered(&self, cursor_position: POINT, paths: SmallVec<[PathBuf; 2]>) {
+        let mut cursor_position = cursor_position;
+        unsafe {
+            ScreenToClient(self.0.hwnd, &mut cursor_position)
+                .ok()
+                .log_err();
+        }
+        let scale_factor = self.0.state.scale_factor.get();
+        let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+            position: logical_point(
+                cursor_position.x as f32,
+                cursor_position.y as f32,
+                scale_factor,
+            ),
+            paths: ExternalPaths(paths),
+        });
+        self.handle_drag_drop(input);
+    }
+}
+
+/// The address a dropped text stands for: the text is trimmed and must be one line that starts with `http://` or `https://` (in any
+/// letter case) and is at most [`DROPPED_ADDRESS_MAX_BYTES`] long. Any other text is not delivered.
+fn address_from_dropped_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > DROPPED_ADDRESS_MAX_BYTES
+        || text.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let starts_with = |scheme: &str| {
+        text.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    };
+    (starts_with("http://") || starts_with("https://")).then(|| text.to_owned())
+}
+
+/// Reads the `CF_UNICODETEXT` of the drag data, if it has any: at most [`DROPPED_TEXT_MAX_UNITS`] UTF-16 units, up to the first NUL.
+fn read_dropped_text(data: &IDataObject) -> Option<String> {
+    let format = FORMATETC {
+        cfFormat: CF_UNICODETEXT.0,
+        ptd: std::ptr::null_mut() as _,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as _,
+    };
+    // SAFETY: the calls are COM calls on a live `IDataObject`; the global memory behind the returned medium is locked only while
+    // it is read and the medium is released before returning.
+    unsafe {
+        if data.QueryGetData(&format as _) != S_OK {
+            return None;
+        }
+        let mut medium = data.GetData(&format as _).log_err()?;
+        let mut text = None;
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 && !medium.u.hGlobal.is_invalid() {
+            let global = medium.u.hGlobal;
+            let size = windows::Win32::System::Memory::GlobalSize(global);
+            let locked = windows::Win32::System::Memory::GlobalLock(global) as *const u16;
+            if !locked.is_null() {
+                let units = (size / std::mem::size_of::<u16>()).min(DROPPED_TEXT_MAX_UNITS);
+                // `GlobalLock` returned a pointer to `size` bytes that stay valid until `GlobalUnlock`, and `units` 16-bit units
+                // are at most `size` bytes.
+                let units = std::slice::from_raw_parts(locked, units);
+                let length = units
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(units.len());
+                text = Some(String::from_utf16_lossy(&units[..length]));
+                windows::Win32::System::Memory::GlobalUnlock(global).ok();
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        text
     }
 }
 
@@ -1192,6 +1278,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         unsafe {
+            self.1.set(false);
             let idata_obj = pdataobj.ok()?;
             let config = FORMATETC {
                 cfFormat: CF_HDROP.0,
@@ -1202,6 +1289,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
             if idata_obj.QueryGetData(&config as _) == S_OK {
+                self.1.set(true);
                 *pdweffect = DROPEFFECT_COPY;
                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
                     return Ok(());
@@ -1217,20 +1305,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     }
                 });
                 ReleaseStgMedium(&mut idata);
-                let mut cursor_position = cursor_position;
-                ScreenToClient(self.0.hwnd, &mut cursor_position)
-                    .ok()
-                    .log_err();
-                let scale_factor = self.0.state.scale_factor.get();
-                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position: logical_point(
-                        cursor_position.x as f32,
-                        cursor_position.y as f32,
-                        scale_factor,
-                    ),
-                    paths: ExternalPaths(paths),
-                });
-                self.handle_drag_drop(input);
+                self.send_entered(cursor_position, paths);
+            } else if let Some(address) =
+                read_dropped_text(idata_obj).and_then(|text| address_from_dropped_text(&text))
+                && (*pdweffect).0 & DROPEFFECT_COPY.0 != 0
+            {
+                // A link dragged from a browser: the address goes on as the one entry of the dropped paths. It is only
+                // accepted when the drag source allows a copy.
+                self.1.set(true);
+                *pdweffect = DROPEFFECT_COPY;
+                let mut paths = SmallVec::<[PathBuf; 2]>::new();
+                paths.push(PathBuf::from(address));
+                self.send_entered(cursor_position, paths);
             } else {
                 *pdweffect = DROPEFFECT_NONE;
             }
@@ -1250,7 +1336,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
+            *pdweffect = if self.1.get() {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
             self.0
                 .drop_target_helper
                 .DragOver(&cursor_position, *pdweffect)
@@ -1273,6 +1363,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        self.1.set(false);
         unsafe {
             self.0.drop_target_helper.DragLeave().log_err();
         }
@@ -1292,7 +1383,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
+            *pdweffect = if self.1.get() {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
             self.0
                 .drop_target_helper
                 .Drop(idata_obj, &cursor_position, *pdweffect)
@@ -1544,7 +1639,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone());
+    let handler = WindowsDragDropHandler(window.clone(), Cell::new(false));
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.
